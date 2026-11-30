@@ -2174,14 +2174,65 @@ public class PatientOrderService implements AutoCloseable {
 		requireNonNull(request);
 
 		FindPatientOrdersQueryContext queryContext = createFindPatientOrdersQueryContext(request);
+		boolean pageBeforeEnrichment = queryContext.pageBeforeEnrichment;
+		// Break ties on both paths so that rows with equal sort values can't repeat or go missing across pages
+		String orderByColumns = String.join(", ", queryContext.orderByColumns) + ", bq.patient_order_id, bq.page_triage_group_id";
+
+		// The active triage join can produce multiple list rows for an order. Carry the
+		// selected group through pagination, while enriching each selected order only once.
+		String rawOrderCtes = pageBeforeEnrichment ? """
+				eligible AS MATERIALIZED (
+					SELECT raw_po.patient_order_id, raw_po.order_date, raw_po.patient_first_name,
+						raw_po.patient_last_name, raw_po.episode_closed_at, raw_po.referring_practice_name,
+						raw_po.primary_payor_name, tr.patient_order_triage_group_id AS page_triage_group_id
+					FROM patient_order raw_po
+					LEFT JOIN patient_order_triage_group tr
+						ON raw_po.patient_order_id = tr.patient_order_id AND tr.active = TRUE
+					WHERE raw_po.institution_id=?
+					{{rawPatientOrderWhereClauseLines}}
+				),
+				page_rows AS MATERIALIZED (
+					SELECT bq.patient_order_id, bq.page_triage_group_id
+					FROM eligible bq
+					ORDER BY {{orderByColumns}}
+					LIMIT ?
+					OFFSET ?
+				),
+				raw_base AS MATERIALIZED (
+					SELECT raw_po.*
+					FROM patient_order raw_po
+					WHERE raw_po.patient_order_id IN (SELECT patient_order_id FROM page_rows)
+				)
+				""" : """
+				raw_base AS MATERIALIZED (
+					SELECT raw_po.*
+					FROM patient_order raw_po
+					WHERE raw_po.institution_id=?
+					{{rawPatientOrderWhereClauseLines}}
+				)
+				""";
+		String triageJoin = pageBeforeEnrichment ? """
+				JOIN page_rows pr ON bo.patient_order_id = pr.patient_order_id
+				LEFT JOIN patient_order_triage_group tr ON tr.patient_order_triage_group_id = pr.page_triage_group_id
+				""" : """
+				LEFT JOIN patient_order_triage_group tr
+					ON bo.patient_order_id = tr.patient_order_id
+				 AND tr.active = TRUE
+				""";
+		String paginatedSelect = pageBeforeEnrichment ? """
+				SELECT bq.*, (SELECT COUNT(*) FROM eligible) AS total_count
+				FROM base_query bq
+				ORDER BY {{orderByColumns}}
+				""" : """
+				SELECT bq.*, COUNT(*) OVER () AS total_count
+				FROM base_query bq
+				ORDER BY {{orderByColumns}}
+				LIMIT ?
+				OFFSET ?
+				""";
 
 		String sql = """
-					WITH raw_base AS MATERIALIZED (
-						SELECT raw_po.*
-						FROM patient_order raw_po
-						WHERE raw_po.institution_id=?
-						{{rawPatientOrderWhereClauseLines}}
-					),
+					WITH {{rawOrderCtes}},
 					inst AS (
 						SELECT i.*
 						FROM institution i
@@ -2206,7 +2257,7 @@ public class PatientOrderService implements AutoCloseable {
 				),
 				reason_for_referral_query AS (
 					SELECT por.patient_order_id,
-								 STRING_AGG(porr.description, ', ' ORDER BY por.display_order) AS reason_for_referral
+								 STRING_AGG(porr.description, ', ' ORDER BY por.display_order, por.patient_order_referral_reason_id) AS reason_for_referral
 					FROM patient_order_referral por
 					JOIN raw_base bo
 					  ON bo.patient_order_id = por.patient_order_id
@@ -2336,7 +2387,7 @@ public class PatientOrderService implements AutoCloseable {
 					  ON ss.created_by_account_id = a.account_id
 					WHERE i_1.institution_id = a.institution_id
 						AND ss.skipped = FALSE
-					ORDER BY ss.patient_order_id, ss.created DESC
+					ORDER BY ss.patient_order_id, ss.created DESC, ss.screening_session_id
 				),
 				ss_intake_query AS (
 					SELECT DISTINCT ON (ss.patient_order_id)
@@ -2370,7 +2421,7 @@ public class PatientOrderService implements AutoCloseable {
 					  ON ss.created_by_account_id = a.account_id
 					WHERE i_1.institution_id = a.institution_id
 						AND ss.skipped = FALSE
-					ORDER BY ss.patient_order_id, ss.created DESC
+					ORDER BY ss.patient_order_id, ss.created DESC, ss.screening_session_id
 				),
 				recent_scheduled_screening_query AS (
 					SELECT DISTINCT ON (poss.patient_order_id)
@@ -2387,7 +2438,7 @@ public class PatientOrderService implements AutoCloseable {
 					JOIN raw_base bo
 					  ON bo.patient_order_id = poss.patient_order_id
 					WHERE poss.canceled = FALSE
-					ORDER BY poss.patient_order_id, poss.scheduled_date_time
+					ORDER BY poss.patient_order_id, poss.scheduled_date_time, poss.patient_order_scheduled_screening_id
 				),
 				patient_mrns AS MATERIALIZED (
 					SELECT DISTINCT
@@ -2636,7 +2687,7 @@ public class PatientOrderService implements AutoCloseable {
 							THEN nrcismgq.next_resource_check_in_scheduled_at_date_time
 							ELSE NULL::timestamp
 						END AS next_contact_scheduled_at,
-						bo.*
+						bo.*{{pageTriageGroupProjection}}
 					FROM raw_base bo
 					LEFT JOIN patient_order_disposition pod
 						ON bo.patient_order_disposition_id = pod.patient_order_disposition_id
@@ -2660,9 +2711,7 @@ public class PatientOrderService implements AutoCloseable {
 						ON bo.patient_order_id = ssq.patient_order_id
 					LEFT JOIN ss_intake_query ssiq
 						ON bo.patient_order_id = ssiq.patient_order_id
-					LEFT JOIN patient_order_triage_group tr
-						ON bo.patient_order_id = tr.patient_order_id
-					 AND tr.active = TRUE
+					{{triageJoin}}
 					LEFT JOIN patient_order_care_type poct
 						ON tr.patient_order_care_type_id = poct.patient_order_care_type_id::text
 					LEFT JOIN account panel_account
@@ -2690,23 +2739,16 @@ public class PatientOrderService implements AutoCloseable {
 					FROM enriched po
 					WHERE 1=1
 					{{whereClauseLines}}
-				),
-					paged AS (
-						SELECT
-							bq.*,
-							COUNT(*) OVER () AS total_count
-						FROM base_query bq
 					)
-					SELECT
-						bq.*
-					FROM paged bq
-					ORDER BY {{orderByColumns}}
-					LIMIT ?
-					OFFSET ?
+					{{paginatedSelect}}
 					""".trim()
+				.replace("{{rawOrderCtes}}", rawOrderCtes.strip())
+				.replace("{{triageJoin}}", triageJoin.strip())
+				.replace("{{pageTriageGroupProjection}}", pageBeforeEnrichment ? ", pr.page_triage_group_id" : ", tr.patient_order_triage_group_id AS page_triage_group_id")
+				.replace("{{paginatedSelect}}", paginatedSelect.strip())
 				.replace("{{whereClauseLines}}", queryContext.whereClauseLines.stream().collect(Collectors.joining("\n")))
 				.replace("{{rawPatientOrderWhereClauseLines}}", queryContext.rawPatientOrderWhereClauseLines.stream().collect(Collectors.joining("\n")))
-				.replace("{{orderByColumns}}", queryContext.orderByColumns.stream().collect(Collectors.joining(", ")))
+				.replace("{{orderByColumns}}", orderByColumns)
 				.trim();
 
 		List<Object> finalParameters = new ArrayList<>(queryContext.rawPatientOrderParameters.size() + queryContext.parameters.size() + queryContext.limitOffsetParameters.size());
@@ -3087,6 +3129,11 @@ public class PatientOrderService implements AutoCloseable {
 		queryContext.parameters = parameters;
 		queryContext.rawPatientOrderParameters = rawPatientOrderParameters;
 		queryContext.limitOffsetParameters = limitOffsetParameters;
+		queryContext.pageBeforeEnrichment = whereClauseLines.isEmpty() && patientOrderSortRules.stream()
+				.allMatch(sortRule -> switch (sortRule.getPatientOrderSortColumnId()) {
+					case ORDER_DATE, PATIENT_FIRST_NAME, PATIENT_LAST_NAME, EPISODE_CLOSED_AT, PRACTICE, INSURANCE -> true;
+					default -> false;
+				});
 
 		return queryContext;
 	}
@@ -8394,6 +8441,7 @@ public class PatientOrderService implements AutoCloseable {
 		private List<Object> rawPatientOrderParameters = List.of();
 		@Nonnull
 		private List<Object> limitOffsetParameters = List.of();
+		private boolean pageBeforeEnrichment;
 	}
 
 	@NotThreadSafe
